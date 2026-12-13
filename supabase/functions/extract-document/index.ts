@@ -249,11 +249,15 @@ Deno.serve(async request => {
           detail: 'high'
         };
       } else if (mimeType.startsWith('image/')) {
-        const signed = await client.storage
+        const download = await client.storage
           .from(file.storage_bucket || 'hub-documents')
-          .createSignedUrl(file.storage_path, 10 * 60);
-        if (signed.error) throw signed.error;
-        return { type: 'input_image', image_url: signed.data.signedUrl, detail: 'high' };
+          .download(file.storage_path);
+        if (download.error) throw download.error;
+        if (!knownBytes) totalBytes += download.data.size;
+        if (totalBytes > MAX_AI_INPUT_BYTES) {
+          throw new Error('This document is too large for one AI reading. The saved files are unchanged.');
+        }
+        return { type: 'input_image', image_url: await toDataUrl(download.data, mimeType), detail: 'high' };
       }
       return null;
     }));
