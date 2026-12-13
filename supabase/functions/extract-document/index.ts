@@ -1,9 +1,32 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
-const OPENAI_MODEL = 'gpt-5-mini';
+// All scanner profiles share this server-side model and Standard pricing.
+const DOCUMENT_READER = {
+  model: 'gpt-6.1-terra',
+  reasoningEffort: 'low',
+  usdPerMillion: { input: 1, cachedInput: 0.05, cacheWrite30m: 1.25, cacheWrite12h: 2.50, output: 5 },
+  longContextThreshold: 272_000
+};
 const MAX_AI_INPUT_BYTES = 30 * 1024 * 1024;
-const INPUT_USD_PER_MILLION = 0.25;
-const OUTPUT_USD_PER_MILLION = 2.00;
+
+function estimateUsage(usage) {
+  const inputTokens = Number(usage?.input_tokens) || 0;
+  const outputTokens = Number(usage?.output_tokens) || 0;
+  const details = usage?.input_tokens_details;
+  const cachedInputTokens = Number(details?.cached_tokens) || 0;
+  const cacheWriteTokens = Number(details?.cache_write_tokens) || 0;
+  const cacheWrite12hTokens = Number(details?.cache_write_tokens_details?.ttl_12h_tokens) || 0;
+  const cacheWrite30mTokens = cacheWriteTokens - cacheWrite12hTokens;
+  const uncachedInputTokens = inputTokens - cachedInputTokens - cacheWriteTokens;
+  const rates = DOCUMENT_READER.usdPerMillion;
+  const inputCost = uncachedInputTokens * rates.input + cachedInputTokens * rates.cachedInput
+    + cacheWrite30mTokens * rates.cacheWrite30m + cacheWrite12hTokens * rates.cacheWrite12h;
+  const outputCost = outputTokens * rates.output;
+  const longContext = inputTokens > DOCUMENT_READER.longContextThreshold;
+  const costUsd = Number(((inputCost * (longContext ? 2 : 1)
+    + outputCost * (longContext ? 1.5 : 1)) / 1_000_000).toFixed(6));
+  return { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, cacheWrite12hTokens, costUsd };
+}
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -246,7 +269,9 @@ Deno.serve(async request => {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        model: OPENAI_MODEL,
+        model: DOCUMENT_READER.model,
+        reasoning: { effort: DOCUMENT_READER.reasoningEffort },
+        service_tier: 'default',
         store: false,
         input: [{ role: 'user', content }],
         text: {
@@ -263,16 +288,24 @@ Deno.serve(async request => {
     if (!openaiResponse.ok) {
       throw new Error(openaiResult?.error?.message || 'OpenAI could not read the document.');
     }
+    if (openaiResult.status !== 'completed') {
+      throw new Error('OpenAI did not finish reading this document. Try again or enter the values manually.');
+    }
     const extractedTextOutput = outputText(openaiResult);
     if (!extractedTextOutput) throw new Error('OpenAI returned no readable document values.');
     const extracted = JSON.parse(extractedTextOutput);
-    const inputTokens = Number(openaiResult?.usage?.input_tokens) || 0;
-    const outputTokens = Number(openaiResult?.usage?.output_tokens) || 0;
-    const cost = Number(((inputTokens * INPUT_USD_PER_MILLION + outputTokens * OUTPUT_USD_PER_MILLION) / 1_000_000).toFixed(6));
+    const usage = estimateUsage(openaiResult.usage);
+    const model = openaiResult.model || DOCUMENT_READER.model;
     const extractedData = {
       ...extracted,
-      model: OPENAI_MODEL,
-      usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+      model,
+      usage: {
+        input_tokens: usage.inputTokens,
+        output_tokens: usage.outputTokens,
+        cached_input_tokens: usage.cachedInputTokens,
+        cache_write_tokens: usage.cacheWriteTokens,
+        cache_write_12h_tokens: usage.cacheWrite12hTokens
+      },
       processed_at: new Date().toISOString()
     };
     const updateResult = await client.from('hub_documents').update({
@@ -282,13 +315,13 @@ Deno.serve(async request => {
       extracted_data: extractedData,
       review_fields: extracted.review_fields || [],
       confidence: extracted.overall_confidence,
-      processing_cost_usd: cost
+      processing_cost_usd: usage.costUsd
     }).eq('id', documentId).select('*').single();
     if (updateResult.error) throw updateResult.error;
 
     return json({
       document: updateResult.data,
-      usage: { inputTokens, outputTokens, costUsd: cost, model: OPENAI_MODEL }
+      usage: { ...usage, model }
     });
   } catch (error) {
     if (documentId) {
