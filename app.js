@@ -1,4 +1,4 @@
-const APP_VERSION='1.3.0';
+const APP_VERSION='1.3.1';
 const SEED={"tripSummaries":[],"campgrounds":[],"stays":[],"tripPlans":[],"fuel":[],"def":[],"siteFees":[],"electric":[],"sharedNotes":[],"vehicleDetails":[],"meta":{"source":"Supabase","version":APP_VERSION},"phillisUpgrades":[],"rubyMaintenance":[],"rubyUpgrades":[],"phillisMaintenance":[]};
 const KEY='phillis-ruby-hub-v04', OLDKEY='phillis-ruby-hub-v03';
 const NO_TRIP_VALUE='__everyday_ruby__';
@@ -2302,9 +2302,10 @@ function bindOpenRoadsScanner(record={}){
 let electricDocumentEditorState={items:[],initialOrder:'',changed:false,readAfterSave:false,draftDocument:null,draftDocumentId:''};
 function clearElectricDocumentEditor({discardDraft=false}={}){
   const draftDocumentId=electricDocumentEditorState.draftDocumentId;
+  const recoveredDraft=electricDocumentEditorState.recoveredDraft;
   electricDocumentEditorState.items.forEach(item=>item.url&&(/^blob:/i.test(item.url)||item.kind==='pending')&&URL.revokeObjectURL(item.url));
   electricDocumentEditorState={items:[],initialOrder:'',changed:false,readAfterSave:false,draftDocument:null,draftDocumentId:''};
-  if(discardDraft&&draftDocumentId&&window.ADVENTURE_HUB_STORE?.discardHubDocumentDraft){
+  if(discardDraft&&!recoveredDraft&&draftDocumentId&&window.ADVENTURE_HUB_STORE?.discardHubDocumentDraft){
     window.ADVENTURE_HUB_STORE.discardHubDocumentDraft(draftDocumentId).catch(error=>console.warn('The unused electric-bill draft could not be removed.',error));
   }
 }
@@ -2330,6 +2331,8 @@ function renderElectricDocumentEditor(){
   count.textContent=`${items.length} ${items.length===1?'file':'files'} attached · no set limit`;
   const launch=$('#openDocumentScanner');
   if(launch)launch.textContent=items.length?'Add another page or PDF':'Scan or add document';
+  const read=$('#readRecoveredElectricBill');
+  if(read)read.hidden=!electricDocumentEditorState.recoveredDraft||!items.some(item=>item.documentId===electricDocumentEditorState.draftDocumentId);
   $$('[data-electric-document-up]',host).forEach(button=>button.onclick=()=>moveElectricDocumentItem(+button.dataset.electricDocumentUp,-1));
   $$('[data-electric-document-down]',host).forEach(button=>button.onclick=()=>moveElectricDocumentItem(+button.dataset.electricDocumentDown,1));
   $$('[data-electric-document-remove]',host).forEach(button=>button.onclick=()=>removeElectricDocumentItem(+button.dataset.electricDocumentRemove));
@@ -2348,6 +2351,13 @@ function moveElectricDocumentItem(index,direction){
 function removeElectricDocumentItem(index){
   const [removed]=electricDocumentEditorState.items.splice(index,1);
   if(removed?.kind==='pending'&&removed.url)URL.revokeObjectURL(removed.url);
+  if(electricDocumentEditorState.recoveredDraft&&!electricDocumentEditorState.items.some(item=>item.documentId===electricDocumentEditorState.draftDocumentId)){
+    electricDocumentEditorState.draftDocument=null;
+    electricDocumentEditorState.draftDocumentId='';
+    electricDocumentEditorState.recoveredDraft=false;
+    const resume=$('#resumeElectricBill');
+    if(resume)resume.hidden=false;
+  }
   electricDocumentEditorState.changed=true;
   renderElectricDocumentEditor();
   const status=$('#documentScannerAttachStatus');
@@ -2408,6 +2418,61 @@ function bindElectricDocumentEditor(record={}){
     :'Add the first page, picture, or PDF for this bill.';
   bindDocumentScannerLauncher(record);
 }
+async function offerSavedElectricBillDraft(){
+  const cloud=window.ADVENTURE_HUB_CLOUD;
+  const footer=$('#documentScannerAttachStatus')?.parentElement;
+  if(!cloud?.client||!cloud.user?.id||!footer||!['owner','editor'].includes(cloud.role))return;
+  const {client,householdId,user}=cloud;
+  try{
+    const result=await client.from('hub_documents')
+      .select('id,display_title,document_type,ai_processing_status,extracted_data,extracted_text,review_fields,hub_document_links(id),hub_document_files(id,document_id,page_number,original_filename,mime_type,file_size_bytes,storage_bucket,storage_path)')
+      .eq('household_id',householdId).eq('created_by',user.id).eq('source_app','travel-journal')
+      .eq('document_type','electric_bill').is('document_date',null)
+      .in('ai_processing_status',['failed','review']).order('uploaded_at',{ascending:false});
+    if(result.error)throw result.error;
+    const row=result.data.find(item=>!item.hub_document_links.length&&item.hub_document_files.length);
+    if(!row||!footer.isConnected)return;
+    const resume=document.createElement('button');
+    resume.id='resumeElectricBill';
+    resume.type='button';
+    resume.className='secondary';
+    resume.textContent='Resume saved bill scan';
+    const read=resume.cloneNode();
+    read.id='readRecoveredElectricBill';
+    read.textContent='Review saved bill scan';
+    read.hidden=true;
+    footer.before(resume,read);
+    read.onclick=()=>openElectricDraftDocumentReview(electricDocumentEditorState.draftDocument);
+    resume.onclick=async()=>{
+      if(electricDocumentEditorState.items.length||electricDocumentEditorState.draftDocumentId){
+        $('#documentScannerAttachStatus').textContent='Remove the pages in this form before resuming the saved scan.';
+        return;
+      }
+      resume.disabled=true;
+      try{
+        const files=await Promise.all(row.hub_document_files.slice().sort((a,b)=>a.page_number-b.page_number).map(async file=>{
+          const bucket=file.storage_bucket||'hub-documents';
+          const signed=await client.storage.from(bucket).createSignedUrl(file.storage_path,600);
+          if(signed.error)throw signed.error;
+          return {id:file.id,documentId:file.document_id,pageNumber:file.page_number,originalFilename:file.original_filename,mimeType:file.mime_type,fileSizeBytes:file.file_size_bytes,storageBucket:bucket,storagePath:file.storage_path,url:signed.data.signedUrl};
+        }));
+        if(!footer.isConnected||!$('#entryDialog').open||electricDocumentEditorState.items.length)return;
+        const draft={documentId:row.id,documentTitle:row.display_title,documentType:row.document_type,documentAiStatus:row.ai_processing_status,documentExtractedData:row.extracted_data,documentExtractedText:row.extracted_text,documentReviewFields:row.review_fields,documentFiles:files};
+        electricDocumentEditorState.items=files.map(file=>({...file,kind:'existing',fileId:file.id}));
+        electricDocumentEditorState.draftDocumentId=row.id;
+        electricDocumentEditorState.draftDocument=draft;
+        electricDocumentEditorState.recoveredDraft=true;
+        electricDocumentEditorState.changed=true;
+        resume.hidden=true;
+        renderElectricDocumentEditor();
+        openElectricDraftDocumentReview(draft);
+      }catch(error){
+        console.warn('The saved electric-bill draft could not be opened.',error);
+        if(footer.isConnected)$('#documentScannerAttachStatus').textContent='The saved scan could not be opened. Try resuming it again.';
+      }finally{resume.disabled=false;}
+    };
+  }catch(error){console.warn('Saved electric-bill drafts could not be checked.',error);}
+}
 function electricDocumentChanges(){
   const order=electricDocumentEditorState.items.map(electricDocumentItemKey).join('|');
   if(!electricDocumentEditorState.changed&&order===electricDocumentEditorState.initialOrder)return null;
@@ -2459,7 +2524,7 @@ function bindDocumentScannerLauncher(record={}){
             launch.disabled=false;
           }
         }
-        if(readAfterSave&&!record?._cloudId&&window.ADVENTURE_HUB_STORE?.createElectricBillDraft){
+        if(readAfterSave&&!record?._cloudId&&!electricDocumentEditorState.recoveredDraft&&window.ADVENTURE_HUB_STORE?.createElectricBillDraft){
           if(status)status.textContent='Uploading the bill and starting the reader…';
           launch.disabled=true;
           try{
@@ -3011,7 +3076,10 @@ function openEntry(type,index=null,returnTripIndex=null){
     bindOpenRoadsScanner(type==='fuel'?purchase:{});
     renderOpenRoadsScanner();
   }
-  if(type==='electric')bindElectricDocumentEditor(index===null?{}:(db.electric?.[index]||{}));
+  if(type==='electric'){
+    bindElectricDocumentEditor(index===null?{}:(db.electric?.[index]||{}));
+    if(index===null)void offerSavedElectricBillDraft();
+  }
   if(['phillis-maint','phillis-upgrade','ruby-maint','ruby-upgrade','sitepayment','trip-plan'].includes(type)){
     const key=type==='phillis-maint'?'phillisMaintenance':type==='phillis-upgrade'?'phillisUpgrades':type==='ruby-maint'?'rubyMaintenance':type==='ruby-upgrade'?'rubyUpgrades':type==='trip-plan'?'tripPlans':'siteFees';
     bindMultiReceiptEditor(index===null?{}:(db[key]?.[index]||{}));
